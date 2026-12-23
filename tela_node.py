@@ -230,6 +230,38 @@ def _norm_vram_budget(value) -> str:
         f"P1_Tela: vram_budget『{value}』格式不对。填 16gb / 12gb / 8gb / 8192mb / auto（小写带单位），或直接下拉选。")
 
 
+# 传给 tela 的显存预算 = 显卡显存总大小 − 3GB（统一给系统/桌面/ComfyUI 留 3GB）
+_VRAM_HEADROOM_GB = 3.0
+_VRAM_MIN_BUDGET_GB = 3.0
+
+
+def _gpu_total_gb() -> float:
+    """读当前 CUDA 卡的总显存（GiB，四舍五入到整 GB）。"""
+    if not torch.cuda.is_available():
+        raise ValueError("P1_Tela: vram_budget=auto 但检测不到 CUDA 显卡；请在下拉里手动选你的显卡显存（如 16gb），或用 vram_custom_gb 填数字。")
+    mib = torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory / (1024 * 1024)
+    return float(round(mib / 1024.0))
+
+
+def _effective_vram_budget(choice, custom_gb=0.0) -> str:
+    """vram_budget 的值 = 显卡显存总大小（auto=自动读显卡；下拉选；或 vram_custom_gb 自定义填）。
+    三种来源一律减 3GB 作为 tela 的 --vram-budget：
+    20GB卡→17gb；16GB→13gb；12GB→9gb；10GB→7gb；8GB→5gb；6GB→3gb。"""
+    if custom_gb is not None and float(custom_gb) > 0:
+        total = float(custom_gb)
+    else:
+        s = str(choice if choice is not None else AUTO).strip().lower().replace(" ", "")
+        if not s or s == AUTO:
+            total = _gpu_total_gb()
+        else:
+            m = re.fullmatch(r"(\d+(?:\.\d+)?)\s*(?:gb?|g)?", s)
+            if not m:
+                raise ValueError(f"P1_Tela: vram_budget『{choice}』看不懂，请下拉选显卡显存或选 auto；也可用 vram_custom_gb 填数字。")
+            total = float(m.group(1))
+    budget = int(max(_VRAM_MIN_BUDGET_GB, total - _VRAM_HEADROOM_GB))
+    return f"{budget}gb"
+
+
 def build_tela_command(*, tela_exe, models_root, source, refs, first_frame, prompt_text,
                        checkpoint, text_encoder, video_vae, video_vae_decode, audio_vae,
                        upsampler, lora, lora_strength=1.0, quant_dit="auto", quant_text="auto",
@@ -329,8 +361,8 @@ class P1_TelaTaoMateUpscale(io.ComfyNode):
                 io.Int.Input("steps", default=2, min=1, max=2),
                 io.Int.Input("seed", default=42, min=0, max=0xFFFFFFFFFFFFFFFF, control_after_generate=True),
                 io.Combo.Input("spark", options=["on", "off"], default="on", tooltip="Spark 稀疏注意力"),
-                io.Combo.Input("vram_budget", options=["16gb", "12gb", "10gb", "8gb", "6gb", "4gb", "auto"], default="16gb",
-                               tooltip="给 tela 的显存硬上限 = 显卡显存减 2~3GB（20GB 卡→16gb；16GB→12gb；12GB→8~10gb；8GB→6gb）。auto=让 tela 自己顶格（不推荐，实测会占到 19/20GB）"),
+                io.Combo.Input("vram_budget", options=["auto", "24gb", "20gb", "16gb", "12gb", "10gb", "8gb", "6gb", "4gb"], default="auto",
+                               tooltip="选你的显卡显存总大小（24gb/20gb/16gb/12gb/10gb/8gb/6gb），auto=自动检测你的显卡。节点统一减 3GB 后传给 tela（如 16GB 卡→13gb 预算，留 3GB 给系统），不需要自己算"),
                 # --- 时间窗口（15s 长片）：0/0 = 单窗 ---
                 io.Int.Input("window_frames", default=141, min=0, max=100000,
                              tooltip="时间窗帧数（17k+5 合法，如 141）；0=单窗整条（仅适合 ≤5s）"),
@@ -346,6 +378,8 @@ class P1_TelaTaoMateUpscale(io.ComfyNode):
                 io.Image.Input("first_frame", optional=True, tooltip="可选：高清首帧（--first-frame）"),
                 io.String.Input("tela_exe", default="", optional=True,
                                 tooltip="留空=自动找（TELA_EXE→PATH→%LOCALAPPDATA%\\tela→Mie-Tela .runtime）"),
+                io.Float.Input("vram_custom_gb", default=0.0, min=0.0, max=256.0, step=0.5,
+                               tooltip="自定义显卡显存 GB（如 13 或者 12.5）；填了(>0)就优先于上面的下拉/auto，同样自动减 3GB。不用就留 0"),
             ],
             outputs=[io.Video.Output(display_name="video")],
         )
@@ -354,11 +388,13 @@ class P1_TelaTaoMateUpscale(io.ComfyNode):
     def execute(cls, video, reference_images=None, prompt="", checkpoint=AUTO,
                 text_encoder=AUTO, video_vae=AUTO, video_vae_decode=AUTO, audio_vae=AUTO,
                 upsampler=AUTO, lora=AUTO, lora_strength=1.0, scale=3.0, denoise=0.5, steps=2,
-                seed=42, spark="on", vram_budget="16gb", window_frames=141, window_overlap=39,
+                seed=42, spark="on", vram_budget="auto", window_frames=141, window_overlap=39,
                 window_blend="warmup", window_rope="local", quant_dit=AUTO, quant_text=AUTO,
-                quant_vae_dec=AUTO, extra_options="", first_frame=None, tela_exe="") -> io.NodeOutput:
+                quant_vae_dec=AUTO, extra_options="", first_frame=None, tela_exe="",
+                vram_custom_gb=0.0) -> io.NodeOutput:
         if window_frames and window_overlap >= window_frames:
             raise ValueError("P1_Tela: window_overlap 必须小于 window_frames")
+        vram_eff = _effective_vram_budget(vram_budget, vram_custom_gb)
 
         # autogrow dict：{reference_1: IMAGE, ...} → 按数字序收集
         ref_list = []
@@ -407,12 +443,15 @@ class P1_TelaTaoMateUpscale(io.ComfyNode):
             lora_strength=lora_strength, quant_dit=quant_dit, quant_text=quant_text,
             quant_vae_dec=quant_vae_dec, scale=scale, denoise=denoise, steps=steps, seed=seed,
             window_frames=window_frames, window_overlap=window_overlap, window_blend=window_blend,
-            window_rope=window_rope, spark=spark, vram_budget=vram_budget, extra_options=extra_options)
+            window_rope=window_rope, spark=spark, vram_budget=vram_eff, extra_options=extra_options)
         cmd += ["-o", str(out_path)]
 
         logging.info("[P1_Tela] 模型: DiT=%s | TE=%s | VAE=%s/%s | audio=%s | upsampler=%s | lora=%s(%s) | 参考图=%d 张",
                      ck_name, te_name, vv_name, vd_name, av_name, up_name,
                      lora_name or "none", f"{float(lora_strength):g}", len(refs))
+        logging.info("[P1_Tela] 显存预算: 显卡=%s → --vram-budget %s（统一留 3GB）",
+                     f"自定义 {float(vram_custom_gb):g}GB" if (vram_custom_gb and float(vram_custom_gb) > 0)
+                     else ("自动" if str(vram_budget).strip().lower() == AUTO else str(vram_budget)), vram_eff)
         logging.info("[P1_Tela] tela=%s | 工作目录 %s（日志 tela.log）", tela, work)
         logging.info("[P1_Tela] 命令: %s", " ".join(f'"{c}"' if " " in c else c for c in cmd))
 

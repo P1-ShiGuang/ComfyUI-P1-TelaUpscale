@@ -16,7 +16,7 @@ P1_时光 自研节点：**`P1_Tela超分(TaoMate 2K·滑窗+首帧)`**（`P1_Te
 - **模型自动查找**：checkpoint / text_encoder / video_vae / video_vae_decode / audio_vae / upsampler / lora 全部走 ComfyUI `models/` 下拉；默认 `auto` 按规则自动挑标准文件，也可选具体文件。
 - **时间滑窗**：`window_frames=141 / window_overlap=39` —— 5s 片自动单窗（结果不变），15s 自动排 4 窗融合，显存恒定；更长也能跑。
 - **高清首帧** `first_frame`（可选，透传 `--first-frame`）：放与视频开头对应的高清开场帧；**不算 `<Picture N>`、不要写进提示词**。
-- **显存预算** `vram_budget`：`16gb / 12gb / 10gb / 8gb / 6gb / 4gb / auto`，建议填“显卡显存 − 2~3GB”；`auto` 不推荐（实测会顶到 19/20GB 且不更快）。
+- **显存**：`vram_budget` 填**你的显卡显存总大小**（`auto` 自动读显卡 / `24gb` / `20gb` / `16gb` / `12gb` / `10gb` / `8gb` / `6gb`），或 `vram_custom_gb` 自己填数字（如 `13`）；节点**统一减 3GB** 后传给 tela（`--vram-budget`）：20GB 卡→`17gb`、16GB→`13gb`、12GB→`9gb`、10GB→`7gb`、8GB→`5gb`、6GB→`3gb`（留 3GB 给系统/桌面/ComfyUI）。
 - **自动找 tela.exe**：`tela_exe` 参数 → 环境变量 `TELA_EXE` → `PATH` → `%LOCALAPPDATA%\tela\bin\tela.exe` → `custom_nodes/*/.runtime/tela-*/bin/tela.exe`。
 - 取消队列会 kill 掉 tela 子进程；运行前会先腾 ComfyUI 的显存（tela 自己峰值 ~17/20 GiB）。
 
@@ -65,12 +65,12 @@ git clone https://github.com/P1-ShiGuang/ComfyUI-P1-TelaUpscale.git
 
 ### 显存/内存/速度参考（实测 RTX 3080 20G / 64G RAM / 24fps，480p → 2592×1440）
 
-| 片长 | 帧数 | 窗口 | `vram_budget 16gb` 耗时 | 峰值 |
+| 片长 | 帧数 | 窗口 | 预算 16gb 耗时 | 峰值 |
 |---|---|---|---|---|
 | 5 s | 124 | 单窗 | 5.2–6 min | 16.5–16.9 GiB |
 | 15 s | 362 | 4 窗 | 21–24 min | 16.8–17.0 GiB |
-| 同上 `vram_budget 8gb` | 362 | 4 窗 | 只慢 3–4% | 9.52 GiB（成片与 16gb 逐像素一致） |
-| `vram_budget auto` | 124 | 单窗 | 不更快 | 19.10 GiB（不推荐） |
+| 同上，预算 8gb | 362 | 4 窗 | 只慢 3–4% | 9.52 GiB（成片与 16gb 逐像素一致） |
+| 旧版 `auto`（不设预算顶格） | 124 | 单窗 | 不更快 | 19.10 GiB（这就是为什么现在 auto=自动减 3GB） |
 
 ---
 
@@ -86,7 +86,8 @@ git clone https://github.com/P1-ShiGuang/ComfyUI-P1-TelaUpscale.git
 | `scale` | 3.0 | 480p→2K 用 3（720p→2K 用 2） |
 | `denoise` / `steps` / `seed` | 0.5 / 2 / 42 | 官方默认值，保持即可 |
 | `spark` | `on` | Spark 稀疏注意力（on/off） |
-| `vram_budget` | `16gb` | 显存上限 = 显存−2~3GB。20G→16gb；16G→12gb；12G→8~10gb；8G→6~8gb |
+| `vram_budget` | `auto` | **你的显卡显存总大小**：`auto`=自动检测 / `24gb` / `20gb` / `16gb` / `12gb` / `10gb` / `8gb` / `6gb`。节点统一减 3GB 传给 tela（16GB 卡→`--vram-budget 13gb`） |
+| `vram_custom_gb` | `0` | 自定义显卡显存 GB（如 `13`、`12.5`）；`>0` 时优先于上面的下拉/auto，同样减 3GB。不用留 0 |
 | `window_frames` | 141 | 时间窗帧数（合法 17k+5：56/73/90/107/124/141/158/175/…；0=单窗） |
 | `window_overlap` | 39 | 窗口重叠（< window_frames；常用 22/39/56） |
 | `window_blend` / `window_rope` | `warmup` / `local` | 窗口融合 / RoPE 方式 |
@@ -130,7 +131,8 @@ git clone https://github.com/P1-ShiGuang/ComfyUI-P1-TelaUpscale.git
 - **参考图动态槽 optional**：只接 2 张（或 Ctrl+B 忽略某张）也能提交，不会再报 `Required input is missing: reference_N`（旧版此 bug 已修）。注意忽略后 `<Picture N>` 按实际接通的重新编号，提示词要同步改。
 - **输出尺寸**：源 864×480 → 输出 2592×1440（按 32 对齐 pad 到 896×512 → stage2 2688×1536 → 裁回 3× 原尺寸）。与官方链路的 2560×1440 略不同。
 - **5s 单窗**：124 帧会自动落在 `window_frames=141` 单窗里（日志有 `collapses to a single pass` 提示，正常）。
-- **耗时**：主要看显卡；`vram_budget` 只影响流式（8gb 只慢 3–4%，成片与 16gb 逐像素一致：362 帧 PSNR=inf / SSIM=1.000000）。
+- **耗时**：主要看显卡；显存预算只影响流式（预算 8gb 只慢 3–4%，成片与 16gb 逐像素一致：362 帧 PSNR=inf / SSIM=1.000000）。
+- **旧语义迁移**：旧版下拉里填的是「给 tela 的预算」，新版填的是「你的显卡显存」——旧工作流里存的 `16gb` 现在按“16GB 卡”算（→ `13gb` 预算）；想恢复原预算：20GB 卡选 `20gb`（→17gb）或 `auto`。
 - **提示词不是万能的**：480p 源片里只有十几像素的手指，没参考图时细节有上限；手/小物要更稳，就给构图一致的手部特写当 `<Picture N>` 并点名。
 - **模型名不同**：节点下拉填的具体文件名带子目录（如 `MiniMax-H3\...`）；你本机目录不同就改选下拉里的实际文件，或改回 `auto`。
 - 每次运行会在 `ComfyUI/temp/p1_tela_*` 留一份 `out.mp4` + 参考 PNG + `tela.log`（可手动删）。
